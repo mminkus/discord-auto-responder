@@ -304,6 +304,49 @@ class DiscordAPI:
 
 
 
+def _normalize_usernames(raw) -> List[str]:
+    """Build a lowercased allowlist from config.
+
+    Accepts a comma-separated string (what the web UI saves) or a list (if the
+    config.json is hand-edited). An empty result means "reply to everyone".
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return [str(u).strip().lstrip("@").lower() for u in raw if str(u).strip()]
+
+
+def _should_reply_to(author: str, cfg: dict) -> bool:
+    """True if the DM author is allowed to receive an auto-reply."""
+    allowed = _normalize_usernames(cfg.get("allowed_usernames"))
+    if not allowed:
+        return True  # No allowlist configured -> reply to everyone
+    return author.lower() in allowed
+
+
+async def _delayed_reply(token: str, channel_id: int) -> None:
+    """Wait a random delay, then send the configured response.
+
+    Runs as a detached task so the gateway loop keeps sending heartbeats during
+    the (potentially long) wait. Sleeping inline would stall heartbeats and drop
+    the connection well before a multi-minute delay elapsed.
+    """
+    cfg = read_config()["DISCORD_AUTO_RESPONDER"]
+    delay_min = float(cfg.get("reply_delay_min_seconds", 0) or 0)
+    delay_max = float(cfg.get("reply_delay_max_seconds", delay_min) or delay_min)
+    if delay_max < delay_min:
+        delay_min, delay_max = delay_max, delay_min
+
+    delay = random.uniform(delay_min, delay_max)
+    await asyncio.sleep(delay)
+
+    # Re-read so a message edited during the wait is respected.
+    cfg = read_config()["DISCORD_AUTO_RESPONDER"]
+    discordapi = DiscordAPI(token)
+    await discordapi.send_message(channel_id, cfg["responder_message"])
+
+
 class DiscordWebSocket:
     def __init__(self) -> None:
         self.websocket_instance = None
@@ -389,10 +432,13 @@ class DiscordWebSocket:
                     message_content = event_data["d"]["content"]
                     author = event_data["d"]["author"]["username"]
                     channel_id = event_data["d"]["channel_id"]
-                    if "guild_id" not in event_data["d"] and author != self.username:
+                    cfg = read_config()['DISCORD_AUTO_RESPONDER']
+                    is_dm = "guild_id" not in event_data["d"]
+                    if is_dm and author != self.username and _should_reply_to(author, cfg):
                         # print(f"📩 DM from {author}: {message_content}")
-                        discordapi = DiscordAPI(token)
-                        await discordapi.send_message(channel_id, read_config()['DISCORD_AUTO_RESPONDER']['responder_message'])
+                        # Schedule the reply after a random delay without blocking
+                        # the gateway loop (heartbeats must keep flowing).
+                        asyncio.create_task(_delayed_reply(token, channel_id))
             except Exception as e:
                 # print(f"Error: {e}")
                 break
