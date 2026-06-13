@@ -26,8 +26,11 @@ import asyncio
 
 from .current_state import State_AutoResponder
 from .utils import read_config
+from .logger import get_logger
 
 clinit(autoreset=True)
+
+log = get_logger()
 
 
 
@@ -229,7 +232,7 @@ class DiscordAPI:
 
             return build_number
         except Exception as e:
-            # print(f"Failed to get latest build number: {e}")
+            log.warning("Failed to fetch Discord build number: %s", e)
             return None
 
 
@@ -285,14 +288,18 @@ class DiscordAPI:
         try:
             response = self.session.post(URL, json=payload)
             if response.status_code == 200:
-                # print(f"Sent content of length {len(content)} to channel: {channel_id}")
-                pass
+                log.info("Sent reply (%d chars) to channel %s", len(content), channel_id)
             else:
-                # print(f"Failed to send message: {response.text}")
-                pass
+                log.error(
+                    "Failed to send reply to channel %s: HTTP %s — %s",
+                    channel_id, response.status_code, response.text,
+                )
+                State_AutoResponder.errors.append(
+                    f"Send failed (HTTP {response.status_code}) — see DARconfig/logs.log"
+                )
         except Exception as e:
-            # print(f"Error: {e}")
-            pass
+            log.exception("Error sending reply to channel %s: %s", channel_id, e)
+            State_AutoResponder.errors.append(f"Send error: {e}")
 
     def build_x_super_properties(self) -> str:
         props_str = f'{{"os":"Linux","browser":"Chrome","device":"","system_locale":"en-US","browser_user_agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","browser_version":"131.0.0.0","os_version":"","referrer":"","referring_domain":"","referrer_current":"","referring_domain_current":"","release_channel":"stable","client_build_number":{self.buildnumb},"client_event_source":null,"has_client_mods":false}}'
@@ -302,6 +309,39 @@ class DiscordAPI:
 
 
 
+
+
+_TOKEN_PLACEHOLDER = "YOUR ACCOUNT TOKEN HERE"
+
+
+def _clean_token(raw) -> str:
+    """Strip whitespace and accidental surrounding quotes from a pasted token."""
+    if not raw:
+        return ""
+    t = str(raw).strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
+        t = t[1:-1].strip()
+    return t
+
+
+def _validate_token(token: str) -> Optional[str]:
+    """Return a human-readable problem, or None if the token looks usable.
+
+    Only catches obvious mistakes (empty, placeholder, absurd length). A
+    well-formed but invalid/expired token can only be detected by Discord, which
+    closes the gateway with code 4004.
+    """
+    if not token:
+        return "No token set — paste your account token on the configuration page."
+    if token == _TOKEN_PLACEHOLDER:
+        return "Token is still the default placeholder — set your real account token."
+    if len(token) > 4096:
+        return (f"Token looks malformed: {len(token)} chars (expected ~70-90). "
+                "You probably pasted the wrong value.")
+    if len(token) < 50:
+        return (f"Token looks too short: {len(token)} chars (expected ~70-90). "
+                "It may be truncated.")
+    return None
 
 
 def _normalize_usernames(raw) -> List[str]:
@@ -325,7 +365,7 @@ def _should_reply_to(author: str, cfg: dict) -> bool:
     return author.lower() in allowed
 
 
-async def _delayed_reply(token: str, channel_id: int) -> None:
+async def _delayed_reply(token: str, channel_id: int, author: str = "") -> None:
     """Wait a random delay, then send the configured response.
 
     Runs as a detached task so the gateway loop keeps sending heartbeats during
@@ -339,10 +379,15 @@ async def _delayed_reply(token: str, channel_id: int) -> None:
         delay_min, delay_max = delay_max, delay_min
 
     delay = random.uniform(delay_min, delay_max)
+    log.info(
+        "Reply to %s on channel %s scheduled in %.0fs (%.1f min)",
+        author or "?", channel_id, delay, delay / 60,
+    )
     await asyncio.sleep(delay)
 
     # Re-read so a message edited during the wait is respected.
     cfg = read_config()["DISCORD_AUTO_RESPONDER"]
+    log.info("Delay elapsed — sending reply to %s on channel %s", author or "?", channel_id)
     discordapi = DiscordAPI(token)
     await discordapi.send_message(channel_id, cfg["responder_message"])
 
@@ -357,8 +402,13 @@ class DiscordWebSocket:
         self.last_heartbeat: float = None
 
     async def connect(self):
+        # Discord's READY payload for a real user account (full guild / DM /
+        # user list) routinely exceeds the websockets default max_size of 1 MiB.
+        # Without lifting this cap, a *successful* login is closed with code
+        # 1009 the instant READY arrives, which looks like an auth failure.
         self.websocket_instance = await connect(
-            "wss://gateway.discord.gg/?v=10&encoding=json"
+            "wss://gateway.discord.gg/?v=10&encoding=json",
+            max_size=None,
         )
 
     async def get_heartbeat_interval(self) -> None:
@@ -390,14 +440,20 @@ class DiscordWebSocket:
                 }
             )
         )
+        raw = None
         try:
-            resp = json.loads(await self.websocket_instance.recv())
+            raw = await self.websocket_instance.recv()
+            resp = json.loads(raw)
             self.username = resp["d"]["user"]["username"]
             self.required_action = resp["d"].get("required_action")
             self.heartbeat_counter += 1
             self.last_heartbeat = time.time()
             return resp
         except Exception as e:
+            # A failed IDENTIFY usually means an invalid/expired token: Discord
+            # replies with op 9 (Invalid Session) and closes, so resp has no
+            # ["d"]["user"]. Log the raw frame to make the cause visible.
+            log.error("Authentication failed: %s | raw frame: %s", e, raw)
             return False
 
     async def send_heartbeat(self):
@@ -408,21 +464,39 @@ class DiscordWebSocket:
         self.last_heartbeat = time.time()
 
     async def listen(self, token: str, activity: Presence = None):
-        await self.connect()
-        await self.get_heartbeat_interval()
+        try:
+            await self.connect()
+            log.info("Gateway connected")
+            await self.get_heartbeat_interval()
+            log.debug("Heartbeat interval: %s ms", self.heartbeat_interval)
+        except Exception as e:
+            log.exception("Failed to connect to Discord gateway: %s", e)
+            State_AutoResponder.errors.append(f"Gateway connect failed: {e}")
+            State_AutoResponder.status = "OFF [CONNECT FAILED]"
+            return
 
         auth_resp = await self.authenticate(token, activity)
         if not auth_resp:
-            # print("Failed to Authenticate")
+            State_AutoResponder.errors.append(
+                "Authentication failed (invalid/expired token?) — see DARconfig/logs.log"
+            )
+            State_AutoResponder.status = "OFF [AUTH FAILED]"
             return
 
-        # print(f"Authenticated {self.username} {self.required_action}")
+        log.info("Authenticated as '%s' (required_action=%s)", self.username, self.required_action)
+        if self.required_action:
+            # e.g. REQUIRE_VERIFIED_PHONE / AGREEMENTS — the account can connect
+            # but Discord will reject message sends until this is resolved.
+            log.warning("Account has a pending required_action: %s", self.required_action)
+            State_AutoResponder.errors.append(f"Discord required_action: {self.required_action}")
+
+        allowlist = _normalize_usernames(read_config()['DISCORD_AUTO_RESPONDER'].get("allowed_usernames"))
+        log.info("Allowlist: %s", allowlist or "(empty — replying to everyone)")
 
         while True:
             try:
                 State_AutoResponder.status = f"OPERATING NORMALLY {self.heartbeat_counter:04}"
                 if time.time() - self.last_heartbeat >= self.heartbeat_interval / 1000 - 5:
-                    # print(f"💓 Sending Heartbeat {self.heartbeat_counter:04}")
                     await self.send_heartbeat()
 
                 incoming_message = await self.websocket_instance.recv()
@@ -434,13 +508,21 @@ class DiscordWebSocket:
                     channel_id = event_data["d"]["channel_id"]
                     cfg = read_config()['DISCORD_AUTO_RESPONDER']
                     is_dm = "guild_id" not in event_data["d"]
-                    if is_dm and author != self.username and _should_reply_to(author, cfg):
-                        # print(f"📩 DM from {author}: {message_content}")
+
+                    if not is_dm or author == self.username:
+                        continue  # Ignore guild messages and our own messages.
+
+                    log.debug("DM from '%s' on channel %s: %r", author, channel_id, message_content)
+                    if _should_reply_to(author, cfg):
                         # Schedule the reply after a random delay without blocking
                         # the gateway loop (heartbeats must keep flowing).
-                        asyncio.create_task(_delayed_reply(token, channel_id))
+                        asyncio.create_task(_delayed_reply(token, channel_id, author))
+                    else:
+                        log.info("Ignoring DM from '%s' — not in allowlist %s", author, allowlist)
             except Exception as e:
-                # print(f"Error: {e}")
+                log.exception("Listen loop terminated: %s", e)
+                State_AutoResponder.errors.append(f"Listen loop error: {e}")
+                State_AutoResponder.status = "OFF [DISCONNECTED]"
                 break
 
 
@@ -499,6 +581,14 @@ async def discord_auto_responder():
     #     await socket.listen(token, activity)
 
     # else:
+    token = _clean_token(token)
+    problem = _validate_token(token)
+    if problem:
+        log.error("Token problem: %s", problem)
+        State_AutoResponder.errors.append(problem)
+        State_AutoResponder.status = "OFF [BAD TOKEN]"
+        return
+
     State_AutoResponder.status = "LOADED"
 
     socket = DiscordWebSocket()
