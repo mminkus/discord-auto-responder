@@ -21,7 +21,7 @@ from typing import List, Union, Dict, Tuple, Optional
 from enum import Enum, IntEnum
 from colorama import init as clinit
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 import asyncio
 
 from .current_state import State_AutoResponder
@@ -220,6 +220,7 @@ class DiscordAPI:
             return matches
 
         try:
+            build_number = None
             files = _extract_asset_files()
             for file in files:
                 build_url = f"https://discord.com{file}"
@@ -294,12 +295,12 @@ class DiscordAPI:
                     "Failed to send reply to channel %s: HTTP %s — %s",
                     channel_id, response.status_code, response.text,
                 )
-                State_AutoResponder.errors.append(
+                _record_error(
                     f"Send failed (HTTP {response.status_code}) — see DARconfig/logs.log"
                 )
         except Exception as e:
             log.exception("Error sending reply to channel %s: %s", channel_id, e)
-            State_AutoResponder.errors.append(f"Send error: {e}")
+            _record_error(f"Send error: {e}")
 
     def build_x_super_properties(self) -> str:
         props_str = f'{{"os":"Linux","browser":"Chrome","device":"","system_locale":"en-US","browser_user_agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","browser_version":"131.0.0.0","os_version":"","referrer":"","referring_domain":"","referrer_current":"","referring_domain_current":"","release_channel":"stable","client_build_number":{self.buildnumb},"client_event_source":null,"has_client_mods":false}}'
@@ -392,6 +393,30 @@ async def _delayed_reply(token: str, channel_id: int, author: str = "") -> None:
     await discordapi.send_message(channel_id, cfg["responder_message"])
 
 
+# Reconnect backoff (seconds). Discord routinely closes the gateway with code
+# 1001 and expects a prompt reconnect, so a healthy session reconnects after a
+# short fixed delay; repeated pre-auth failures back off exponentially.
+_RECONNECT_DELAY = 5
+_MAX_RECONNECT_DELAY = 300
+_MAX_ERRORS = 30
+
+
+def _record_error(message: str) -> None:
+    """Append to the status error list, keeping only the most recent entries."""
+    State_AutoResponder.errors.append(message)
+    del State_AutoResponder.errors[:-_MAX_ERRORS]
+
+
+def _close_code(exc: Exception):
+    """Best-effort extraction of a websocket close code from an exception."""
+    for attr in ("rcvd", "sent"):
+        frame = getattr(exc, attr, None)
+        code = getattr(frame, "code", None)
+        if code is not None:
+            return code
+    return getattr(exc, "code", None)
+
+
 class DiscordWebSocket:
     def __init__(self) -> None:
         self.websocket_instance = None
@@ -400,6 +425,7 @@ class DiscordWebSocket:
         self.required_action: str = None
         self.heartbeat_interval: int = None
         self.last_heartbeat: float = None
+        self.auth_close_code = None
 
     async def connect(self):
         # Discord's READY payload for a real user account (full guild / DM /
@@ -451,9 +477,11 @@ class DiscordWebSocket:
             return resp
         except Exception as e:
             # A failed IDENTIFY usually means an invalid/expired token: Discord
-            # replies with op 9 (Invalid Session) and closes, so resp has no
-            # ["d"]["user"]. Log the raw frame to make the cause visible.
-            log.error("Authentication failed: %s | raw frame: %s", e, raw)
+            # closes with code 4004. Record the close code so the caller can tell
+            # a fatal bad-token case apart from a transient drop during login.
+            self.auth_close_code = _close_code(e)
+            log.error("Authentication failed (close=%s): %s | raw frame: %s",
+                      self.auth_close_code, e, raw)
             return False
 
     async def send_heartbeat(self):
@@ -463,32 +491,42 @@ class DiscordWebSocket:
         self.heartbeat_counter += 1
         self.last_heartbeat = time.time()
 
-    async def listen(self, token: str, activity: Presence = None):
+    async def listen(self, token: str, activity: Presence = None) -> str:
+        """Connect, authenticate, and process gateway events until disconnected.
+
+        Returns a reconnect decision for the caller:
+          "reconnect" — authenticated, then the connection dropped (e.g. 1001);
+                        reconnect promptly.
+          "retry"     — transient failure before/at authentication; reconnect
+                        with backoff.
+          "fatal"     — unrecoverable (e.g. 4004 invalid token); stop.
+        """
         try:
             await self.connect()
             log.info("Gateway connected")
             await self.get_heartbeat_interval()
             log.debug("Heartbeat interval: %s ms", self.heartbeat_interval)
         except Exception as e:
-            log.exception("Failed to connect to Discord gateway: %s", e)
-            State_AutoResponder.errors.append(f"Gateway connect failed: {e}")
-            State_AutoResponder.status = "OFF [CONNECT FAILED]"
-            return
+            log.warning("Failed to connect to Discord gateway: %s", e)
+            _record_error(f"Gateway connect failed: {e}")
+            return "retry"
 
         auth_resp = await self.authenticate(token, activity)
         if not auth_resp:
-            State_AutoResponder.errors.append(
-                "Authentication failed (invalid/expired token?) — see DARconfig/logs.log"
-            )
-            State_AutoResponder.status = "OFF [AUTH FAILED]"
-            return
+            if self.auth_close_code == 4004:
+                _record_error("Authentication failed (invalid/expired token) — see DARconfig/logs.log")
+                State_AutoResponder.status = "OFF [AUTH FAILED]"
+                return "fatal"
+            # Some other close during the handshake (network, 1001, etc.) — retry.
+            _record_error("Login interrupted before authentication — retrying")
+            return "retry"
 
         log.info("Authenticated as '%s' (required_action=%s)", self.username, self.required_action)
         if self.required_action:
             # e.g. REQUIRE_VERIFIED_PHONE / AGREEMENTS — the account can connect
             # but Discord will reject message sends until this is resolved.
             log.warning("Account has a pending required_action: %s", self.required_action)
-            State_AutoResponder.errors.append(f"Discord required_action: {self.required_action}")
+            _record_error(f"Discord required_action: {self.required_action}")
 
         allowlist = _normalize_usernames(read_config()['DISCORD_AUTO_RESPONDER'].get("allowed_usernames"))
         log.info("Allowlist: %s", allowlist or "(empty — replying to everyone)")
@@ -519,11 +557,16 @@ class DiscordWebSocket:
                         asyncio.create_task(_delayed_reply(token, channel_id, author))
                     else:
                         log.info("Ignoring DM from '%s' — not in allowlist %s", author, allowlist)
+            except ConnectionClosed as e:
+                # Routine: Discord asks clients to reconnect (1001) or the link
+                # drops. Hand back to the caller to reconnect.
+                log.warning("Gateway connection closed (%s) — reconnecting", e)
+                _record_error(f"Disconnected: {e}")
+                return "reconnect"
             except Exception as e:
-                log.exception("Listen loop terminated: %s", e)
-                State_AutoResponder.errors.append(f"Listen loop error: {e}")
-                State_AutoResponder.status = "OFF [DISCONNECTED]"
-                break
+                # A single malformed/unexpected event must not kill the session.
+                log.exception("Error handling gateway event (skipping): %s", e)
+                continue
 
 
 
@@ -591,8 +634,28 @@ async def discord_auto_responder():
 
     State_AutoResponder.status = "LOADED"
 
-    socket = DiscordWebSocket()
-    await socket.listen(token)
+    # Discord periodically closes the gateway (code 1001) and expects the client
+    # to reconnect; networks also drop. Loop with backoff so the responder
+    # survives reconnects. Only a fatal condition (e.g. bad token) stops it.
+    # Pending delayed replies are independent tasks and survive reconnects.
+    delay = _RECONNECT_DELAY
+    while True:
+        socket = DiscordWebSocket()
+        result = await socket.listen(token)
+
+        if result == "fatal":
+            log.error("Responder stopped: unrecoverable condition (see DARconfig/logs.log).")
+            return
+
+        if result == "reconnect":
+            delay = _RECONNECT_DELAY  # healthy session ended; reconnect promptly
+
+        log.info("Reconnecting in %ds ...", delay)
+        State_AutoResponder.status = f"RECONNECTING ({delay}s)"
+        await asyncio.sleep(delay)
+
+        if result == "retry":
+            delay = min(delay * 2, _MAX_RECONNECT_DELAY)  # back off on repeated failures
         
         
 if __name__ == "__main__":
