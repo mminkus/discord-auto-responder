@@ -122,4 +122,7 @@ def services_status():
 def run_flask_server():
     log = logging.getLogger('werkzeug')
     log.disabled = True
-    app.run( host="0.0.0.0", port=read_config()['SERVER']['port'], debug=False, use_reloader=False, threaded=True )
+    # Bind to loopback only. The control panel serves and accepts the Discord
+    # token in plaintext with no authentication, so it must never be reachable
+    # from the local network or beyond.
+    app.run( host="127.0.0.1", port=read_config()['SERVER']['port'], debug=False, use_reloader=False, threaded=True )

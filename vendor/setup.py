@@ -25,7 +25,10 @@ class Setup:
     "DISCORD_AUTO_RESPONDER": {
         "autostart": false,
         "token": "YOUR ACCOUNT TOKEN HERE",
-        "responder_message": "Pong! Go to configuration page to set up custom message!"
+        "responder_message": "Pong! Go to configuration page to set up custom message!",
+        "allowed_usernames": "",
+        "reply_delay_min_seconds": 300,
+        "reply_delay_max_seconds": 3600
     },
     "MISCELLANEOUS": {
         "refresh_status_after_seconds": 3.4,

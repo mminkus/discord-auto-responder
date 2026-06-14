@@ -1,6 +1,5 @@
 colorama
 rich
-wmi
 flask
 cryptography
 tls_client
